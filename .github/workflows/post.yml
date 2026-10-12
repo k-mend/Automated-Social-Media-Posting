@@ -1,25 +1,34 @@
 name: LinkedIn Daily Post
 
+# ─────────────────────────────────────────────────────────────────────────────
+# TIMING VARIANCE WITHOUT WASTING MINUTES
+# Previously the script slept 0–25 min to vary the post time. That kept the
+# runner idle and burned your shared GitHub Actions minutes (~7 min/run).
+#
+# We removed the sleep. We use ONE daily trigger and let GitHub's natural
+# scheduling delay (scheduled jobs commonly start a few minutes late under
+# load) provide organic variance. Each run now finishes in well under a minute.
+#
+# A Redis "already posted today" guard in linkedln.py is an extra safety net so
+# a manual re-run won't double-post.
+# ─────────────────────────────────────────────────────────────────────────────
+
 on:
   schedule:
-    # 06:14 UTC = 09:14 EAT (UTC+3). Posts DAILY. The script itself adds a
-    # 0–25 min random jitter so posts don't land at the exact same minute
-    # every day (clockwork timing looks automated to the algorithm).
-    #
-    # Each daily run publishes ONE high-quality post (MAX_POSTS_PER_DAY=1 in
-    # linkedln.py) with the source link in the first comment — not two generic
-    # posts like before.
-    #
-    # OPTIONAL — if you'd rather post only on the strongest engagement days
-    # (Tue/Wed/Thu) for higher reach-per-post, swap the line below for:
-    #     - cron: '14 6 * * 2,3,4'
-    # Adjust the time to match where YOUR audience actually is.
+    # UTC. 06:14 UTC = 09:14 EAT (UTC+3). Posts once daily.
+    # OPTIONAL: to post only Tue/Wed/Thu, use:  '14 6 * * 2,3,4'
     - cron: '14 6 * * *'
-  workflow_dispatch: # Keeps your manual run button enabled
+  workflow_dispatch: # manual "Run workflow" button
+
+# Don't let a stuck run eat minutes.
+concurrency:
+  group: linkedin-post
+  cancel-in-progress: false
 
 jobs:
   post:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: linkedln
@@ -30,6 +39,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: 'pip'                       # cache deps → faster installs
+          cache-dependency-path: linkedln/requirements.txt
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -41,15 +52,16 @@ jobs:
           LI_AUTHOR_URN:            ${{ secrets.LI_AUTHOR_URN }}
           UPSTASH_REDIS_REST_URL:      ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_REDIS_REST_TOKEN:    ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
-          # Optional image support. Point LI_IMAGE_DIR at a committed folder of
-          # your own/royalty-free images; LI_IMAGE_PROBABILITY sets how often a
-          # post includes one. Leave LI_IMAGE_DIR empty to stay text-only.
+          # Optional image support (see GUIDE.md § Images).
           LI_IMAGE_DIR:             ${{ vars.LI_IMAGE_DIR }}
           LI_IMAGE_PROBABILITY:     ${{ vars.LI_IMAGE_PROBABILITY }}
         run: python linkedln.py --run-once
 
-      - name: Keep repo active
+      # GitHub disables scheduled workflows after 60 days with NO repo commits.
+      # This tiny empty commit resets that timer so the schedule keeps running.
+      # It's fast and safe (no code change). Remove only if you commit regularly.
+      - name: Keep schedule alive
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git commit --allow-empty -m "chore: keep alive" && git push || true
+          git commit --allow-empty -m "chore: keep workflow schedule alive" && git push || true

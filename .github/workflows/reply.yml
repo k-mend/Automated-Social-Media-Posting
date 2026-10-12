@@ -1,0 +1,62 @@
+name: LinkedIn Reply To Comments
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AUTO-REPLY TO COMMENTS
+#
+# ⚠️ READING the comments on your posts requires LinkedIn's RESTRICTED
+# `r_member_social` scope, which is granted to "select developers only" and is
+# currently closed to new requests. Your app has `w_member_social` (write) but
+# NOT the read scope — so the automatic job below will find no comments to read
+# and will safely do nothing.
+#
+# That's why this workflow is MANUAL ONLY (workflow_dispatch) and the daily
+# schedule is left commented out: we don't want a scheduled job burning your
+# shared Actions minutes to do nothing.
+#
+# ✅ What works TODAY: the MANUAL reply helper. Run locally:
+#     python linkedln/linkedln.py --assist-reply \
+#       --post-urn "urn:li:ugcPost:..." \
+#       --comment-urn "urn:li:comment:(urn:li:ugcPost:...,...)" \
+#       --comment-text "the comment you want to reply to" --post
+#
+# If you are ever granted r_member_social, uncomment the schedule below and the
+# automatic path starts working with no code changes.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: '0 */4 * * *'   # every 4 hours — enable only if you have r_member_social
+
+concurrency:
+  group: linkedin-reply
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: linkedln
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: linkedln/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Reply to recent comments
+        env:
+          GROQ_API_KEY:             ${{ secrets.GROQ_API_KEY }}
+          LI_ACCESS_TOKEN:          ${{ secrets.LI_ACCESS_TOKEN }}
+          LI_AUTHOR_URN:            ${{ secrets.LI_AUTHOR_URN }}
+          UPSTASH_REDIS_REST_URL:      ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN:    ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: python linkedln.py --reply-comments

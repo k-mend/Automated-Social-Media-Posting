@@ -2,6 +2,12 @@
 
 Automated, engagement-aware LinkedIn posting agent.
 
+> 📘 **New to this / setting it up for the first time?** Read **[GUIDE.md](GUIDE.md)**
+> — a complete, beginner-friendly walkthrough covering LinkedIn developer apps,
+> access tokens, scopes, your URN, Groq, Upstash, GitHub secrets, the schedule,
+> replying to comments, images, and troubleshooting. This README is the quick
+> reference; GUIDE.md explains everything from zero.
+
 The agent pulls fresh AI/dev items (GitHub trending, arXiv, Hacker News),
 writes an **original-angle** take on one of them with a Groq LLM, and publishes
 it to LinkedIn — following LinkedIn's current reach rules rather than outdated
