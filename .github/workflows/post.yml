@@ -2,8 +2,18 @@ name: LinkedIn Daily Post
 
 on:
   schedule:
-    # 6:14 AM UTC converts directly to 9:14 AM Kenyan Time (EAT)
-    # This avoids the top-of-the-hour bottleneck so your script triggers reliably!
+    # 06:14 UTC = 09:14 EAT (UTC+3). Posts DAILY. The script itself adds a
+    # 0–25 min random jitter so posts don't land at the exact same minute
+    # every day (clockwork timing looks automated to the algorithm).
+    #
+    # Each daily run publishes ONE high-quality post (MAX_POSTS_PER_DAY=1 in
+    # linkedln.py) with the source link in the first comment — not two generic
+    # posts like before.
+    #
+    # OPTIONAL — if you'd rather post only on the strongest engagement days
+    # (Tue/Wed/Thu) for higher reach-per-post, swap the line below for:
+    #     - cron: '14 6 * * 2,3,4'
+    # Adjust the time to match where YOUR audience actually is.
     - cron: '14 6 * * *'
   workflow_dispatch: # Keeps your manual run button enabled
 
@@ -31,6 +41,11 @@ jobs:
           LI_AUTHOR_URN:            ${{ secrets.LI_AUTHOR_URN }}
           UPSTASH_REDIS_REST_URL:      ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_REDIS_REST_TOKEN:    ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          # Optional image support. Point LI_IMAGE_DIR at a committed folder of
+          # your own/royalty-free images; LI_IMAGE_PROBABILITY sets how often a
+          # post includes one. Leave LI_IMAGE_DIR empty to stay text-only.
+          LI_IMAGE_DIR:             ${{ vars.LI_IMAGE_DIR }}
+          LI_IMAGE_PROBABILITY:     ${{ vars.LI_IMAGE_PROBABILITY }}
         run: python linkedln.py --run-once
 
       - name: Keep repo active
