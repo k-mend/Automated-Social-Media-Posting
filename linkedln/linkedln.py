@@ -12,6 +12,8 @@ Env vars (.env locally, Render Dashboard in production):
     LI_CLIENT_SECRET        — only needed for --auth
     UPSTASH_REDIS_REST_URL  — from upstash.com (free, no card)
     UPSTASH_REDIS_REST_TOKEN
+    LI_IMAGE_DIR            — optional: folder of images to occasionally attach
+    LI_IMAGE_PROBABILITY    — optional: 0.0–1.0 chance a post includes an image
 
 ─── UPSTASH SETUP (one-time, free) ──────────────────────────────────────────
 1. Go to https://upstash.com → Create account (no card needed)
@@ -33,6 +35,7 @@ import os
 import sys
 import json
 import time
+import random
 import hashlib
 import logging
 import feedparser
@@ -60,13 +63,33 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-MAX_POSTS_PER_DAY  = 2
+# One high-quality post per day. On LinkedIn, cadence beyond ~1/day of
+# non-original content triggers frequency down-ranking. Quality > quantity.
+MAX_POSTS_PER_DAY  = 1
 LI_POST_CHAR_LIMIT = 3000
 BODY_CHAR_LIMIT    = 2800
+COMMENT_CHAR_LIMIT = 1250          # LinkedIn comment hard limit
 VIRAL_EXAMPLES     = Path("viral_examples_linkedin.txt")
 POSTING_QUEUE      = Path("queue_linkedin.json")
-LI_API_BASE        = "https://api.linkedin.com/v2"
-REDIS_KEY_TTL      = 7_776_000   # 90 days in seconds
+
+# LinkedIn versioned REST API (used for posts, comments, and image upload so
+# everything shares one base + version header).
+LI_REST_BASE       = "https://api.linkedin.com/rest"
+LI_API_VERSION     = "202501"
+REDIS_KEY_TTL      = 7_776_000     # 90 days in seconds
+
+# Optional image attachment. When enabled, the agent will attach a locally
+# available image to a post "once in a while" (see IMAGE_POST_PROBABILITY).
+# Set LI_IMAGE_DIR to a folder of royalty-free/own images; a random one is
+# chosen. If the folder is empty or unset, posts stay text-only (which still
+# performs well). Env toggles:
+#     LI_IMAGE_DIR            — folder containing .jpg/.png images (optional)
+#     LI_IMAGE_PROBABILITY    — 0.0–1.0, chance a given post includes an image
+IMAGE_DIR             = os.getenv("LI_IMAGE_DIR", "").strip()
+try:
+    IMAGE_POST_PROBABILITY = float(os.getenv("LI_IMAGE_PROBABILITY", "0.35"))
+except ValueError:
+    IMAGE_POST_PROBABILITY = 0.35
 
 
 # ── Upstash Redis — zero-dependency REST client ───────────────────────────────
@@ -144,23 +167,27 @@ def _load_viral_patterns() -> str:
     try:
         return VIRAL_EXAMPLES.read_text(encoding="utf-8")[-3000:]
     except FileNotFoundError:
-        return """Example viral LinkedIn posts:
+        return """Example strong LinkedIn posts (original angle, no clickbait, no body links):
 
-This dev open-sourced a LoRA trainer that cuts GPU costs by 70% 🔥
-3 lines of code. That's it.
+I spent a week migrating a service to the new context-caching API.
+The docs sell it as a cost play. That's not where the value was.
 
-Stop learning PyTorch the hard way 💡
-This repo has 50+ production-ready templates nobody talks about.
-Here's what's inside:
-1. Pre-trained adapters for common tasks
-2. One-click fine-tuning scripts
-3. Cost benchmarks vs full training
+The real win: our prompts got *smaller* because we stopped re-sending
+context we'd already paid to process. Latency dropped more than the bill did.
 
-Anthropic just dropped a paper that changes everything 🚀
-Here's what it means for builders:
-1. Context windows just got smarter
-2. Agents can now self-correct
-3. API cost dropped 30%
+If you're evaluating it purely on token cost, you're measuring the wrong thing.
+What's the first thing you check when a new API promises savings?
+
+---
+
+Everyone's reposting the headline that this repo "cuts GPU cost 70%."
+I pulled it down and ran it on a real workload. Here's the honest version:
+
+- The 70% holds for small LoRA ranks. At higher ranks it's closer to 30%.
+- Setup assumes you already have a clean eval harness. Most teams don't.
+- The real bottleneck was never training cost — it was data quality.
+
+Useful tool. Just not a silver bullet. Curious if anyone's seen the high-rank numbers hold up?
 """
 
 VIRAL_PATTERNS = _load_viral_patterns()
@@ -357,28 +384,50 @@ class ViralLinkedInAgent:
 
     # ── Post generation ────────────────────────────────────────────────────────
     def _build_prompt(self, item: dict) -> str:
-        return f"""Write a viral LinkedIn post about this content.
+        return f"""You are helping a software/ML practitioner write ONE authentic LinkedIn post
+reacting to a piece of tech news. The goal is reach through genuine insight —
+NOT clickbait. LinkedIn's algorithm suppresses engagement-bait, generic
+rephrased headlines, and posts that feel automated. Write like a real engineer
+sharing a considered take.
 
+SOURCE ITEM (your starting point, NOT the whole post):
 TITLE: {item['title']}
 DESCRIPTION: {item['description']}
 
-VIRAL PATTERNS FROM TOP PERFORMERS:
+EXAMPLES OF THE TONE AND STRUCTURE WE WANT:
 {VIRAL_PATTERNS}
 
-LINKEDIN-SPECIFIC RULES:
-1. Hook (line 1): "This [creator/repo] just [achievement]" OR "Stop [mistake]" OR "X things about [topic]:"
-2. One emoji on the hook line only: 🔥, 💡, or 🚀
-3. Value prop: 1-2 punchy sentences after the hook
-4. Numbered list if relevant (max 3 short items, one per line)
-5. Professional but conversational tone — audience is practitioners + hiring managers
-6. Blank line between sections for readability
-7. 2-3 hashtags on the LAST line (e.g. #AI #MachineLearning #OpenSource)
-8. Hard limit: {BODY_CHAR_LIMIT} characters (link appended separately)
-9. Do NOT include any URL in your output
+WRITE A POST THAT:
+1. Opens with a specific, human hook — a point of view, a surprising detail,
+   or a small observation. NOT "This repo just..." or "Stop doing X". NOT a
+   question as the very first line.
+2. Adds an ORIGINAL ANGLE: what does this actually mean for a practitioner?
+   a tradeoff, a caveat, a "here's what the headline misses", or a lesson.
+   It is good to be mildly skeptical or nuanced — that reads as authentic.
+3. Is concrete. Prefer specifics (numbers, a scenario, a gotcha) over hype.
+4. Uses short lines and blank lines between thoughts for mobile readability.
+5. Ends with ONE genuine question to the reader to invite comments
+   (comments drive reach far more than likes).
+
+HARD RULES:
+- Do NOT put any URL or link in the post. The source link goes in a comment.
+  You may write a short line like "Link to the source in the comments." if natural.
+- At most ONE emoji in the whole post, and only if it genuinely fits. None is fine.
+- Hashtags: either NONE, or at most TWO specific, relevant ones on the final
+  line (e.g. #LLMOps #RAG). Never generic mega-tags like #AI #Tech #Innovation.
+- No "I'm thrilled/humbled/excited to share", no fake-vulnerability openers,
+  no "Agree?" bait, no listicle padding.
+- Keep it under {BODY_CHAR_LIMIT} characters. Shorter and sharper is better —
+  aim for 60–150 words.
 
 OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
 
-    def curate_post(self, item: dict) -> str | None:
+    def curate_post(self, item: dict) -> dict | None:
+        """
+        Returns {"body": <post text, no link>, "url": <source url>} or None.
+        The URL is deliberately kept OUT of the body — it is posted as the
+        first comment to avoid LinkedIn's outbound-link reach penalty.
+        """
         try:
             resp = self.groq.chat.completions.create(
                 model="openai/gpt-oss-120b",
@@ -386,7 +435,7 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
                     {
                         "role": "system",
                         "content": (
-                            "You are a professional social media manager. "
+                            "You are a thoughtful software/ML practitioner writing in your own voice. "
                             "Output ONLY the final raw LinkedIn post, nothing else. "
                             "Do NOT use thinking blocks, reasoning steps, preambles, introductions, markdown fences, or any meta-commentary. "
                             "The first character of your output must be the first character of the LinkedIn post."
@@ -395,7 +444,7 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
                     {"role": "user", "content": self._build_prompt(item)},
                 ],
                 max_tokens=1500,
-                temperature=0.6,
+                temperature=0.75,
             )
 
             raw_content = resp.choices[0].message.content.strip()
@@ -427,45 +476,120 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
                 flags=re.IGNORECASE
             ).strip()
 
-            # 4. Remove any remaining lines that look like reasoning (start with numbers/bullets in thinking context)
+            # 4. Remove any remaining lines that look like reasoning
             lines = []
             for line in raw_content.splitlines():
                 stripped = line.strip()
-                # Skip lines that are clearly reasoning blocks
                 if stripped and not (
                     stripped[0].isdigit() and "." in stripped[:3] and any(
                         keyword in line.lower() for keyword in ["deconstruct", "analyze", "key insight", "pattern"]
                     )
                 ):
                     lines.append(line)
-            
             raw_content = "\n".join(lines).strip()
 
-            # 5. Remove URLs from the body (will be added separately)
+            # 5. Strip ANY URL from the body — the link belongs in the comment,
+            #    not the post (outbound links in the body suppress reach).
             body = "\n".join(
                 line for line in raw_content.splitlines()
-                if not line.strip().startswith("http")
+                if not re.search(r"https?://", line)
             ).strip()
 
-            # 6. Enforce character limits
+            # 6. Enforce the body character limit.
             if len(body) > BODY_CHAR_LIMIT:
                 body = body[:BODY_CHAR_LIMIT].rsplit("\n", 1)[0] + "…"
 
-            short = self.shorten_link(item["url"])
-            full  = f"{body}\n\n{short}"
+            if not body:
+                log.warning("Model returned empty body for '%s'.", item["title"])
+                return None
 
-            if len(full) > LI_POST_CHAR_LIMIT:
-                allowed = LI_POST_CHAR_LIMIT - len(short) - 4
-                full    = body[:allowed].rstrip() + f"…\n\n{short}"
-
-            return full
+            return {"body": body, "url": item.get("url", "")}
 
         except Exception as e:
             log.error("Post generation failed for '%s': %s", item["title"], e)
             raise RuntimeError(f"Groq API generation failed: {e}")
 
     # ── LinkedIn API posting ───────────────────────────────────────────────────
-    def _li_post(self, text: str) -> bool:
+    def _li_headers(self) -> dict:
+        return {
+            "Authorization":             f"Bearer {self.li_token}",
+            "Content-Type":              "application/json",
+            "X-Restli-Protocol-Version": "2.0.0",
+            "LinkedIn-Version":          LI_API_VERSION,
+        }
+
+    def _pick_image(self) -> str | None:
+        """Randomly decide whether to attach an image and, if so, pick one."""
+        if not IMAGE_DIR:
+            return None
+        try:
+            folder = Path(IMAGE_DIR)
+            if not folder.is_dir():
+                return None
+            candidates = [
+                p for p in folder.iterdir()
+                if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif"}
+            ]
+            if not candidates:
+                return None
+            if random.random() > IMAGE_POST_PROBABILITY:
+                return None   # this post stays text-only
+            return str(random.choice(candidates))
+        except Exception as e:
+            log.warning("Image selection failed: %s", e)
+            return None
+
+    def _upload_image(self, image_path: str) -> str | None:
+        """
+        Register + upload an image via the Images API.
+        Returns the image URN (urn:li:image:...) to reference in a post,
+        or None on failure (post then falls back to text-only).
+        """
+        try:
+            # 1. Initialize the upload to get a signed upload URL + image URN.
+            init = requests.post(
+                f"{LI_REST_BASE}/images?action=initializeUpload",
+                headers=self._li_headers(),
+                json={"initializeUploadRequest": {"owner": self.li_author}},
+                timeout=10,
+            )
+            if init.status_code not in (200, 201):
+                log.error("Image initializeUpload failed %d: %s",
+                          init.status_code, init.text[:300])
+                return None
+            value      = init.json().get("value", {})
+            upload_url = value.get("uploadUrl")
+            image_urn  = value.get("image")
+            if not upload_url or not image_urn:
+                log.error("Image init response missing uploadUrl/image: %s", value)
+                return None
+
+            # 2. PUT the raw bytes to the signed upload URL.
+            with open(image_path, "rb") as fh:
+                data = fh.read()
+            put = requests.put(
+                upload_url,
+                headers={"Authorization": f"Bearer {self.li_token}"},
+                data=data,
+                timeout=30,
+            )
+            if put.status_code not in (200, 201):
+                log.error("Image byte upload failed %d: %s",
+                          put.status_code, put.text[:200])
+                return None
+
+            log.info("Image uploaded: %s", image_urn)
+            return image_urn
+        except Exception as e:
+            log.error("Image upload error: %s", e)
+            return None
+
+    def _li_post(self, text: str, image_urn: str | None = None,
+                 image_alt: str = "") -> str | None:
+        """
+        Create a post. Returns the post URN (from x-restli-id) on success so a
+        follow-up comment can be attached, or None on failure.
+        """
         payload = {
             "author":      self.li_author,
             "commentary":  text,
@@ -475,31 +599,67 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
                 "targetEntities":                 [],
                 "thirdPartyDistributionChannels": [],
             },
-            "lifecycleState":             "PUBLISHED",
+            "lifecycleState":            "PUBLISHED",
             "isReshareDisabledByAuthor": False,
         }
+
+        # Attach image content if we have one.
+        if image_urn:
+            payload["content"] = {
+                "media": {
+                    "id":    image_urn,
+                    "altText": (image_alt or "Illustrative image")[:4000],
+                }
+            }
+
         try:
             r = requests.post(
-                f"{LI_API_BASE}/posts",
-                headers={
-                    "Authorization":             f"Bearer {self.li_token}",
-                    "Content-Type":              "application/json",
-                    "X-Restli-Protocol-Version": "2.0.0",
-                    "LinkedIn-Version":          "202501",
-                },
-                json=payload, timeout=10,
+                f"{LI_REST_BASE}/posts",
+                headers=self._li_headers(),
+                json=payload, timeout=15,
             )
             if r.status_code in (200, 201):
-                post_id = r.headers.get("x-restli-id", "unknown")
+                post_id = r.headers.get("x-restli-id")
                 log.info("Posted to LinkedIn. ID: %s", post_id)
-                return True
-            
+                return post_id or "unknown"
+
             log.error("LinkedIn API error %d: %s", r.status_code, r.text[:300])
             raise RuntimeError(f"LinkedIn API error {r.status_code}: {r.text[:300]}")
-            
+
         except Exception as e:
             log.error("LinkedIn request failed: %s", e)
             raise RuntimeError(f"LinkedIn request failed: {e}")
+
+    def _li_comment(self, post_urn: str, text: str) -> bool:
+        """
+        Post a first comment on the given post URN. Used to place the source
+        link in the comments (keeps the body link-free for better reach).
+        """
+        if not post_urn or post_urn == "unknown":
+            log.warning("No post URN available; skipping comment.")
+            return False
+
+        text = text[:COMMENT_CHAR_LIMIT]
+        encoded_urn = urllib.parse.quote(post_urn, safe="")
+        payload = {
+            "actor":   self.li_author,
+            "object":  post_urn,
+            "message": {"text": text},
+        }
+        try:
+            r = requests.post(
+                f"{LI_REST_BASE}/socialActions/{encoded_urn}/comments",
+                headers=self._li_headers(),
+                json=payload, timeout=10,
+            )
+            if r.status_code in (200, 201):
+                log.info("Posted link comment on %s", post_urn)
+                return True
+            log.error("Comment API error %d: %s", r.status_code, r.text[:300])
+            return False
+        except Exception as e:
+            log.error("Comment request failed: %s", e)
+            return False
             
     # ── Core pipeline (used by both --run-once and scheduler) ─────────────────
     def run_pipeline(self):
@@ -508,8 +668,27 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
         posted = 0
 
         for item in items[:MAX_POSTS_PER_DAY]:
-            text = self.curate_post(item)
-            if text and self._li_post(text):
+            result = self.curate_post(item)
+            if not result:
+                continue
+            body = result["body"]
+            url  = result["url"]
+
+            # Optionally attach an image ("once in a while, where applicable").
+            image_urn = None
+            image_path = self._pick_image()
+            if image_path:
+                image_urn = self._upload_image(image_path)
+
+            post_urn = self._li_post(body, image_urn=image_urn, image_alt=item["title"])
+            if post_urn:
+                # Put the source link in the first comment (keeps body link-free).
+                if url:
+                    short = self.shorten_link(url)
+                    comment_text = f"Source / read more: {short}"
+                    time.sleep(2)   # small gap before commenting
+                    self._li_comment(post_urn, comment_text)
+
                 mark_as_posted(item["hash"])   # ← saved to Upstash Redis
                 posted += 1
                 time.sleep(3)
@@ -533,8 +712,14 @@ if __name__ == "__main__":
         agent.run_pipeline()
         sys.exit(0)
 
-    # --run-once: used by Render cron job (runs pipeline and exits cleanly)
+    # --run-once: used by CI cron (runs pipeline and exits cleanly)
     if "--run-once" in sys.argv:
+        # Timing variance: posting at the exact same minute every day looks
+        # automated. Jitter 0–25 min (skip with --no-jitter for manual runs).
+        if "--no-jitter" not in sys.argv:
+            delay = random.randint(0, 25 * 60)
+            log.info("Timing jitter: sleeping %d seconds before posting.", delay)
+            time.sleep(delay)
         agent = ViralLinkedInAgent()
         agent.run_pipeline()
         sys.exit(0)
