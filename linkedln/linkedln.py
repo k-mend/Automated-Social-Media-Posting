@@ -84,6 +84,22 @@ LI_REST_BASE       = "https://api.linkedin.com/rest"
 LI_API_VERSION     = os.getenv("LI_API_VERSION", "").strip() or "202609"
 REDIS_KEY_TTL      = 7_776_000     # 90 days in seconds
 
+# ── Where to put the source link ───────────────────────────────────────────
+# Ideally the link goes in the FIRST COMMENT (keeps the post body link-free,
+# which LinkedIn rewards with more reach). BUT creating comments via the API
+# uses the Social Actions endpoint, which is part of LinkedIn's **Community
+# Management API** — a PARTNER-GATED product. With the consumer "Share on
+# LinkedIn" product (scope w_member_social) that call returns:
+#     403 ACCESS_DENIED: partnerApiSocialActions.CREATE
+# i.e. the comment silently fails and the post ends up with NO link at all.
+#
+# So the DEFAULT is "body": the link is appended to the post itself, which
+# always works. If you are ever granted Community Management access, set
+# LI_LINK_PLACEMENT=comment to get the better link-free body behaviour.
+#   LI_LINK_PLACEMENT = body     (default, works for everyone)
+#                     = comment  (needs Community Management partner access)
+LINK_PLACEMENT = (os.getenv("LI_LINK_PLACEMENT", "").strip().lower() or "body")
+
 # Optional image attachment. When enabled, the agent will attach a locally
 # available image to a post "once in a while" (see IMAGE_POST_PROBABILITY).
 # Set LI_IMAGE_DIR to a folder of royalty-free/own images; a random one is
@@ -879,6 +895,21 @@ OUTPUT ONLY THE REPLY TEXT."""
                 continue
             body = result["body"]
             url  = result["url"]
+            short = self.shorten_link(url) if url else ""
+
+            # LINK PLACEMENT — see LINK_PLACEMENT note near the top of the file.
+            # In "body" mode (default, works for everyone) we append the link to
+            # the post text itself before publishing. In "comment" mode we leave
+            # the body link-free and post the link as a comment afterwards
+            # (needs Community Management partner access, or it 403s).
+            body_to_post = body
+            if short and LINK_PLACEMENT == "body":
+                candidate = f"{body}\n\n{short}"
+                if len(candidate) <= LI_POST_CHAR_LIMIT:
+                    body_to_post = candidate
+                else:
+                    allowed = LI_POST_CHAR_LIMIT - len(short) - 4
+                    body_to_post = body[:allowed].rstrip() + f"…\n\n{short}"
 
             # Optionally attach an image ("once in a while, where applicable").
             image_urn = None
@@ -886,14 +917,19 @@ OUTPUT ONLY THE REPLY TEXT."""
             if image_path:
                 image_urn = self._upload_image(image_path)
 
-            post_urn = self._li_post(body, image_urn=image_urn, image_alt=item["title"])
+            post_urn = self._li_post(body_to_post, image_urn=image_urn,
+                                     image_alt=item["title"])
             if post_urn:
-                # Put the source link in the first comment (keeps body link-free).
-                if url:
-                    short = self.shorten_link(url)
+                # In "comment" mode, add the source link as the first comment.
+                # If your app lacks Community Management access this will 403 —
+                # we log it but the post itself already succeeded.
+                if short and LINK_PLACEMENT == "comment":
                     comment_text = f"Source / read more: {short}"
                     time.sleep(2)   # small gap before commenting
-                    self._li_comment(post_urn, comment_text)
+                    if not self._li_comment(post_urn, comment_text):
+                        log.warning("Link comment failed (likely no Community "
+                                    "Management access). Consider "
+                                    "LI_LINK_PLACEMENT=body so the link is never lost.")
 
                 # Remember this post URN (7-day TTL) so the auto-reply job can
                 # find recent posts to scan for comments.

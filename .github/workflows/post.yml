@@ -25,6 +25,10 @@ concurrency:
   group: linkedin-post
   cancel-in-progress: false
 
+# The "Keep schedule alive" step pushes an empty commit; that needs write access.
+permissions:
+  contents: write
+
 jobs:
   post:
     runs-on: ubuntu-latest
@@ -59,6 +63,9 @@ jobs:
           # Set a repo Variable LI_API_VERSION (e.g. 202609) to change it
           # without editing code. Leave unset to use the code default.
           LI_API_VERSION:           ${{ vars.LI_API_VERSION }}
+          # Where the source link goes: "body" (default, works for everyone) or
+          # "comment" (needs LinkedIn Community Management partner access).
+          LI_LINK_PLACEMENT:        ${{ vars.LI_LINK_PLACEMENT }}
         run: python linkedln.py --run-once
 
       # GitHub disables scheduled workflows after 60 days with NO repo commits.

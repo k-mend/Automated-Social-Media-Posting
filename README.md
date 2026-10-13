@@ -18,15 +18,17 @@ it to LinkedIn — following LinkedIn's current reach rules rather than outdated
 LinkedIn's algorithm in 2024–2025 suppresses low-effort, link-heavy, bait-style
 posts. This agent is built around that reality:
 
-- **No link in the post body.** Outbound links in the body cut reach sharply.
-  The source link is posted as the **first comment** instead
-  (`socialActions/{postUrn}/comments`).
+- **Source link handling.** Ideally the link lives in the first *comment* so
+  the post body stays link-free (LinkedIn rewards that with reach). But the
+  comment API is partner-gated (Community Management access), so by **default
+  the link is appended to the post body** (`LI_LINK_PLACEMENT=body`) — which
+  always works. If you have Community Management access, set
+  `LI_LINK_PLACEMENT=comment`.
 - **Original angle, not rephrased headlines.** The prompt asks for a point of
   view, a tradeoff, or a caveat — plus a genuine question to invite comments
   (comments drive reach far more than likes).
 - **Minimal hashtags.** Zero to two specific tags; no generic mega-tags.
-- **One quality post per day** (down from two generic ones), with a 0–25 min
-  random time jitter so posts don't look clockwork-automated. You can switch to
+- **One quality post per day** (down from two generic ones). You can switch to
   Tue/Wed/Thu-only for higher reach-per-post — see the workflow file.
 - **Optional images.** Occasionally attaches an image (configurable) via the
   Images API — image/text posts outperform link posts.
