@@ -332,7 +332,8 @@ finishes in **well under a minute**. We also:
 - Added a **5-minute timeout** so a stuck run can never drain your minutes.
 - Added a **"concurrency group"** so overlapping runs don't pile up.
 - Kept a tiny **"keep schedule alive"** empty commit — GitHub disables scheduled
-  workflows after 60 days with no commits, and this prevents that.
+  workflows after 60 days with no commits, and this prevents that. (The workflow
+  grants `contents: write` so this push is allowed.)
 
 Nothing about *what* gets posted changed — only the wasted waiting time was removed.
 
@@ -350,6 +351,26 @@ cron line to:
 ```yaml
     - cron: '14 6 * * 2,3,4'
 ```
+
+### Are "LinkedIn Daily Post" and "LinkedIn Reply To Comments" the same workflow?
+
+**No — they are two separate workflows that do different jobs.** They look
+similar because every workflow needs the same boilerplate (check out the code,
+set up Python, install dependencies, load secrets). The parts that MATTER are
+different:
+
+| | **LinkedIn Daily Post** | **LinkedIn Reply To Comments** |
+|---|---|---|
+| File | `.github/workflows/post.yml` | `.github/workflows/reply.yml` |
+| Command it runs | `python linkedln.py --run-once` | `python linkedln.py --reply-comments` |
+| Code it triggers | `run_pipeline()` — writes & publishes a post | `reply_to_recent_comments()` — replies to comments |
+| When it runs | **Daily** (cron) + manual button | **Manual button only** (schedule commented out) |
+| Needs partner access? | No (posting works with your scopes) | Yes, to actually read/reply (see section 14) |
+
+A **green checkmark on "Reply To Comments" does NOT mean it replied to anyone.**
+With your current permissions it runs, finds no comments it's allowed to read,
+and exits cleanly (green). That's expected — see section 14 for why. The real
+work is done by **Daily Post**.
 
 ---
 
@@ -446,6 +467,15 @@ Fix: set a repo **Variable** named `LI_API_VERSION` to a current version
 No code edit needed. Find the latest version at
 https://learn.microsoft.com/linkedin/marketing/versioning (the "Latest Version"
 box). This is the error that stopped posting in October 2026.
+
+**"Comment API error 403: ACCESS_DENIED ... partnerApiSocialActions"**
+Posting a comment via the API (used for link-in-comments AND auto-reply) needs
+LinkedIn's **Community Management API**, which is partner-gated — not available
+with the consumer "Share on LinkedIn" product. Your post still publishes fine;
+only the comment step fails. **This is why the default puts the link in the post
+body** (`LI_LINK_PLACEMENT=body`). Only set `LI_LINK_PLACEMENT=comment` if you've
+been granted Community Management access. Nothing to fix otherwise — the link
+goes in the body and the post works.
 
 **"LinkedIn API error 403"**
 Usually a missing scope. Confirm `w_member_social` is listed on your app's Auth
