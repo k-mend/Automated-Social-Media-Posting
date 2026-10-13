@@ -59,4 +59,5 @@ jobs:
           LI_AUTHOR_URN:            ${{ secrets.LI_AUTHOR_URN }}
           UPSTASH_REDIS_REST_URL:      ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_REDIS_REST_TOKEN:    ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          LI_API_VERSION:           ${{ vars.LI_API_VERSION }}
         run: python linkedln.py --reply-comments

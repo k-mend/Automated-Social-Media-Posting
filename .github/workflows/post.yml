@@ -55,6 +55,10 @@ jobs:
           # Optional image support (see GUIDE.md § Images).
           LI_IMAGE_DIR:             ${{ vars.LI_IMAGE_DIR }}
           LI_IMAGE_PROBABILITY:     ${{ vars.LI_IMAGE_PROBABILITY }}
+          # Optional override if LinkedIn sunsets the default version in code.
+          # Set a repo Variable LI_API_VERSION (e.g. 202609) to change it
+          # without editing code. Leave unset to use the code default.
+          LI_API_VERSION:           ${{ vars.LI_API_VERSION }}
         run: python linkedln.py --run-once
 
       # GitHub disables scheduled workflows after 60 days with NO repo commits.

@@ -74,8 +74,14 @@ POSTING_QUEUE      = Path("queue_linkedin.json")
 
 # LinkedIn versioned REST API (used for posts, comments, and image upload so
 # everything shares one base + version header).
+#
+# ⚠️ LinkedIn requires a version header in "YYYYMM" format and REJECTS versions
+# that have been sunset (error 426 NONEXISTENT_VERSION). Versions are supported
+# ~12 months. If posting starts failing with a 426 error, bump this to a current
+# version — see https://learn.microsoft.com/linkedin/marketing/versioning
+# (the page lists the "Latest Version"). As of 2026-09 the latest is 202609.
 LI_REST_BASE       = "https://api.linkedin.com/rest"
-LI_API_VERSION     = "202501"
+LI_API_VERSION     = os.getenv("LI_API_VERSION", "").strip() or "202609"
 REDIS_KEY_TTL      = 7_776_000     # 90 days in seconds
 
 # Optional image attachment. When enabled, the agent will attach a locally

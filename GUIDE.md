@@ -439,6 +439,14 @@ image and attaches it; if upload fails for any reason it quietly posts text-only
 Your access token aged out (~60 days). Re-run `python linkedln/linkedln.py --auth`,
 copy the new token, and update the `LI_ACCESS_TOKEN` secret in GitHub.
 
+**"LinkedIn API error 426" / "NONEXISTENT_VERSION ... is not active"**
+LinkedIn sunset the API version the code was using. Versions last ~12 months.
+Fix: set a repo **Variable** named `LI_API_VERSION` to a current version
+(e.g. `202609`) under Settings → Secrets and variables → Actions → Variables.
+No code edit needed. Find the latest version at
+https://learn.microsoft.com/linkedin/marketing/versioning (the "Latest Version"
+box). This is the error that stopped posting in October 2026.
+
 **"LinkedIn API error 403"**
 Usually a missing scope. Confirm `w_member_social` is listed on your app's Auth
 tab. If it's the auto-reply job failing to read comments, that's the expected
