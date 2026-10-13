@@ -74,8 +74,14 @@ POSTING_QUEUE      = Path("queue_linkedin.json")
 
 # LinkedIn versioned REST API (used for posts, comments, and image upload so
 # everything shares one base + version header).
+#
+# ⚠️ LinkedIn requires a version header in "YYYYMM" format and REJECTS versions
+# that have been sunset (error 426 NONEXISTENT_VERSION). Versions are supported
+# ~12 months. If posting starts failing with a 426 error, bump this to a current
+# version — see https://learn.microsoft.com/linkedin/marketing/versioning
+# (the page lists the "Latest Version"). As of 2026-09 the latest is 202609.
 LI_REST_BASE       = "https://api.linkedin.com/rest"
-LI_API_VERSION     = "202501"
+LI_API_VERSION     = os.getenv("LI_API_VERSION", "").strip() or "202609"
 REDIS_KEY_TTL      = 7_776_000     # 90 days in seconds
 
 # Optional image attachment. When enabled, the agent will attach a locally
@@ -660,10 +666,210 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
         except Exception as e:
             log.error("Comment request failed: %s", e)
             return False
-            
+
+    # ── Replying to comments ────────────────────────────────────────────────
+    #
+    # IMPORTANT SCOPE NOTE:
+    #   • POSTING a reply only needs `w_member_social` (which you have).
+    #   • READING the comments on your post needs `r_member_social`, which
+    #     LinkedIn restricts to "select developers only" and is currently
+    #     closed to new requests. So the FULLY AUTOMATIC path below
+    #     (`reply_to_recent_comments`) will not work until/unless you are
+    #     granted that scope — it is written and guarded so it's ready if you
+    #     ever get access, but it is OFF by default.
+    #   • The MANUAL helper (`assist_reply`) works TODAY with only
+    #     `w_member_social`: you paste a post URN + the comment text, it drafts
+    #     a reply and (optionally) posts it. A human in the loop is also better
+    #     for the algorithm than blanket auto-replies.
+
+    def _generate_reply(self, post_excerpt: str, comment_text: str) -> str | None:
+        """Draft a short, warm, on-topic reply to a comment using Groq."""
+        prompt = f"""Someone commented on my LinkedIn post. Write a short, genuine reply.
+
+MY POST (excerpt):
+{post_excerpt[:600]}
+
+THEIR COMMENT:
+{comment_text[:600]}
+
+REPLY RULES:
+- 1–3 sentences, warm and specific — react to what THEY actually said.
+- Sound like a real person, not a brand. No corporate filler.
+- If they asked a question, answer it briefly and honestly.
+- End by inviting more conversation ONLY if it feels natural (not forced).
+- No hashtags. At most one emoji, and only if it fits. Plain text only.
+
+OUTPUT ONLY THE REPLY TEXT."""
+        try:
+            resp = self.groq.chat.completions.create(
+                model="openai/gpt-oss-120b",
+                messages=[
+                    {"role": "system", "content":
+                        "You write brief, authentic LinkedIn comment replies in a real "
+                        "person's voice. Output ONLY the reply text, nothing else."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=400,
+                temperature=0.7,
+            )
+            reply = resp.choices[0].message.content.strip()
+            reply = re.sub(r"</?(?:think|thought|reasoning|analysis)[^>]*>", "", reply,
+                           flags=re.IGNORECASE).strip()
+            reply = reply.strip('"').strip()
+            return reply[:COMMENT_CHAR_LIMIT] if reply else None
+        except Exception as e:
+            log.error("Reply generation failed: %s", e)
+            return None
+
+    def _reply_to_comment(self, post_urn: str, parent_comment_urn: str,
+                          text: str) -> bool:
+        """
+        Post a nested reply under an existing comment.
+        `parent_comment_urn` is the composite URN of the comment being replied
+        to, e.g. urn:li:comment:(urn:li:ugcPost:123,456). Needs w_member_social.
+        """
+        text = text[:COMMENT_CHAR_LIMIT]
+        encoded_urn = urllib.parse.quote(post_urn, safe="")
+        payload = {
+            "actor":         self.li_author,
+            "object":        post_urn,
+            "message":       {"text": text},
+            "parentComment": parent_comment_urn,
+        }
+        try:
+            r = requests.post(
+                f"{LI_REST_BASE}/socialActions/{encoded_urn}/comments",
+                headers=self._li_headers(),
+                json=payload, timeout=10,
+            )
+            if r.status_code in (200, 201):
+                log.info("Replied to comment %s", parent_comment_urn)
+                return True
+            log.error("Reply API error %d: %s", r.status_code, r.text[:300])
+            return False
+        except Exception as e:
+            log.error("Reply request failed: %s", e)
+            return False
+
+    def _list_comments(self, post_urn: str) -> list[dict]:
+        """
+        List first-level comments on a post.
+        REQUIRES the restricted `r_member_social` scope. With only
+        `w_member_social` this returns [] (LinkedIn responds 403).
+        """
+        encoded_urn = urllib.parse.quote(post_urn, safe="")
+        try:
+            r = requests.get(
+                f"{LI_REST_BASE}/socialActions/{encoded_urn}/comments",
+                headers=self._li_headers(), timeout=10,
+            )
+            if r.status_code == 403:
+                log.warning("Reading comments needs the restricted r_member_social "
+                            "scope — not available. Skipping auto-reply.")
+                return []
+            if r.status_code not in (200, 201):
+                log.error("List comments error %d: %s", r.status_code, r.text[:200])
+                return []
+            return r.json().get("elements", [])
+        except Exception as e:
+            log.error("List comments failed: %s", e)
+            return []
+
+    def reply_to_recent_comments(self, post_urns: list[str] | None = None) -> int:
+        """
+        AUTOMATIC auto-reply. Reads comments on the given post URNs (or, if
+        none given, posts whose URNs we stored in Redis), drafts a reply to any
+        we haven't replied to yet, and posts it. De-dups via Redis so we never
+        reply to the same comment twice.
+
+        ⚠️ Needs the restricted r_member_social scope to READ comments. Without
+        it, `_list_comments` returns [] and this safely does nothing.
+        """
+        replied = 0
+        urns = post_urns or self._recent_post_urns()
+        if not urns:
+            log.info("No post URNs available to scan for comments.")
+            return 0
+
+        for post_urn in urns:
+            for c in self._list_comments(post_urn):
+                comment_urn = c.get("commentUrn") or c.get("id")
+                comment_text = (c.get("message") or {}).get("text", "")
+                actor = c.get("actor", "")
+                if not comment_urn or not comment_text:
+                    continue
+                # Never reply to our own comments (e.g. the link comment).
+                if actor and actor == self.li_author:
+                    continue
+                dedup_key = f"li:replied:{_content_hash(str(comment_urn))}"
+                if redis.exists(dedup_key):
+                    continue
+                reply = self._generate_reply(post_urn, comment_text)
+                if reply and self._reply_to_comment(post_urn, comment_urn, reply):
+                    redis.set_with_ttl(dedup_key)
+                    replied += 1
+                    time.sleep(3)
+        log.info("Auto-reply complete. Replied to %d comment(s).", replied)
+        return replied
+
+    def _recent_post_urns(self) -> list[str]:
+        """
+        Return post URNs we published recently (stored in Redis under
+        li:recentpost:*). Used by auto-reply when no URNs are passed in.
+        """
+        # Upstash REST supports KEYS via the pipeline; keep it simple and
+        # best-effort. Returns [] if Redis is unavailable.
+        if not redis.ok:
+            return []
+        try:
+            data = redis._call("KEYS", "li:recentpost:*")
+            keys = data.get("result", []) or []
+            urns = []
+            for k in keys:
+                v = redis._call("GET", k).get("result")
+                if v:
+                    urns.append(v)
+            return urns
+        except Exception as e:
+            log.warning("Could not list recent posts from Redis: %s", e)
+            return []
+
+    def assist_reply(self, post_urn: str, comment_urn: str,
+                     comment_text: str, auto_post: bool = False) -> str | None:
+        """
+        MANUAL helper that works TODAY with only w_member_social.
+        You supply the post URN, the comment's composite URN, and the comment
+        text (copy them from LinkedIn). It drafts a reply; if auto_post=True it
+        also posts the reply. Returns the drafted reply text.
+        """
+        reply = self._generate_reply(post_urn, comment_text)
+        if not reply:
+            print("Could not generate a reply.")
+            return None
+        print("\n--- Suggested reply ---\n" + reply + "\n-----------------------")
+        if auto_post:
+            if self._reply_to_comment(post_urn, comment_urn, reply):
+                print("✅ Reply posted.")
+            else:
+                print("❌ Failed to post reply (check token/scope).")
+        else:
+            print("(dry run — pass --post to actually publish)")
+        return reply
+
     # ── Core pipeline (used by both --run-once and scheduler) ─────────────────
     def run_pipeline(self):
         log.info("Pipeline starting.")
+
+        # Once-per-day guard. The workflow has several cron triggers to vary
+        # the post TIME, but we only want ONE post per day. The first trigger
+        # that runs sets a day-stamped Redis key; later triggers that day exit.
+        # (If Redis isn't configured, this guard is skipped — see note.)
+        if redis.ok:
+            day_key = f"li:postedday:{time.strftime('%Y-%m-%d', time.gmtime())}"
+            if redis.exists(day_key):
+                log.info("Already posted today (%s). Skipping this trigger.", day_key)
+                return 0
+
         items  = self.fetch_content()
         posted = 0
 
@@ -689,9 +895,26 @@ OUTPUT ONLY THE POST TEXT. No commentary, no quotes, no markdown fences."""
                     time.sleep(2)   # small gap before commenting
                     self._li_comment(post_urn, comment_text)
 
+                # Remember this post URN (7-day TTL) so the auto-reply job can
+                # find recent posts to scan for comments.
+                if redis.ok and post_urn != "unknown":
+                    try:
+                        redis._call("SET", f"li:recentpost:{_content_hash(post_urn)}",
+                                    post_urn, "EX", 604_800)
+                    except Exception as e:
+                        log.warning("Could not store recent post URN: %s", e)
+
                 mark_as_posted(item["hash"])   # ← saved to Upstash Redis
                 posted += 1
                 time.sleep(3)
+
+        # Mark that we've posted today so other cron triggers skip (TTL ~26h).
+        if posted and redis.ok:
+            day_key = f"li:postedday:{time.strftime('%Y-%m-%d', time.gmtime())}"
+            try:
+                redis._call("SET", day_key, "1", "EX", 93_600)
+            except Exception as e:
+                log.warning("Could not set day guard: %s", e)
 
         log.info("Pipeline complete. Posted %d item(s).", posted)
         return posted
@@ -714,14 +937,37 @@ if __name__ == "__main__":
 
     # --run-once: used by CI cron (runs pipeline and exits cleanly)
     if "--run-once" in sys.argv:
-        # Timing variance: posting at the exact same minute every day looks
-        # automated. Jitter 0–25 min (skip with --no-jitter for manual runs).
-        if "--no-jitter" not in sys.argv:
-            delay = random.randint(0, 25 * 60)
-            log.info("Timing jitter: sleeping %d seconds before posting.", delay)
-            time.sleep(delay)
+        # NOTE: timing variance is handled by the GitHub Actions schedule
+        # (several cron trigger times), NOT by sleeping here. Sleeping would
+        # keep the runner idle and burn your shared Actions minutes.
         agent = ViralLinkedInAgent()
         agent.run_pipeline()
+        sys.exit(0)
+
+    # --reply-comments: fetch recent comments on your posts and reply to them
+    # (runs separately from posting; used by its own CI schedule).
+    if "--reply-comments" in sys.argv:
+        agent = ViralLinkedInAgent()
+        agent.reply_to_recent_comments()
+        sys.exit(0)
+
+    # --assist-reply: MANUAL reply helper that works with only w_member_social.
+    # Usage:
+    #   python linkedln.py --assist-reply \
+    #       --post-urn "urn:li:ugcPost:123" \
+    #       --comment-urn "urn:li:comment:(urn:li:ugcPost:123,456)" \
+    #       --comment-text "their comment here" [--post]
+    # Without --post it only drafts (dry run). With --post it publishes.
+    if "--assist-reply" in sys.argv:
+        def _arg(flag, default=""):
+            return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv else default
+        agent = ViralLinkedInAgent()
+        agent.assist_reply(
+            post_urn=_arg("--post-urn"),
+            comment_urn=_arg("--comment-urn"),
+            comment_text=_arg("--comment-text"),
+            auto_post=("--post" in sys.argv),
+        )
         sys.exit(0)
 
     # Default: local scheduler mode (keeps process alive on your own machine)
